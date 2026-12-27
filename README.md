@@ -22,6 +22,7 @@ Each of these leaves one copy in every set:
 ## Safety
 
 - The last copy in a set can't be ticked.
+- Files in cloud folders (OneDrive, Dropbox, Google Drive and others) and on shared or network drives can be looked at but never deleted, even when they appear as an ordinary folder. A folder synced by a service that doesn't register with Windows may not be recognised.
 - Files that look like part of a game, app, program or project are marked as risky, and the buttons above skip them. This is a guess, so look through the list before deleting.
 - Files that changed since the scan are left alone.
 - Windows is asked to warn you before anything is deleted permanently.

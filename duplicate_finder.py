@@ -3,11 +3,13 @@
 Open this file in Thonny and press the green Run button (F5).
 Finds files with exactly the same contents, whatever they are called.
 Files you delete go to the Windows Recycle Bin.
+It never deletes from cloud folders or shared drives.
 Needs nothing installed beyond Python itself.
 """
 
 import ctypes
 import hashlib
+import json
 import os
 import queue
 import re
@@ -16,6 +18,7 @@ import subprocess
 import threading
 import time
 import tkinter as tk
+import winreg
 from ctypes import wintypes
 from tkinter import filedialog, messagebox, ttk
 
@@ -39,6 +42,7 @@ class FileInfo:
         self.size = size
         self.mtime_ns = mtime_ns
         self.risk = ""  # why deleting it could break something
+        self.locked = False  # on a cloud or shared drive: never deleted
 
     def unchanged(self):
         """True if the file is still there exactly as it was when scanned."""
@@ -176,6 +180,127 @@ def risk_of(path, known):
             or ("" if ending in EVERYDAY_ENDINGS else "Unusual type"))
 
 
+# ------------------------------------------------- cloud and shared drives
+
+CLOUD, SHARED = "Cloud drive", "Shared drive"
+CLOUD_NAMES = ("onedrive", "dropbox", "google drive", "googledrive", "icloud", "pcloud",
+               "nextcloud", "owncloud", "synologydrive", "synology drive", "box sync")
+CLOUD_EXACT = {"my drive", "shared drives", "box", "mega", "megasync", "proton drive"}
+LOCAL_SYSTEMS = {"NTFS", "REFS", "EXFAT", "FAT32", "FAT", "UDF", "CDFS"}
+ALWAYS_LOCAL_OR_FREE = 0x80000 | 0x100000  # marks that only cloud files carry
+
+
+def tidy(path):
+    """One way of writing each path, so two can be compared."""
+    path = os.path.normcase(os.path.abspath(path))
+    if path.startswith("\\\\?\\unc\\"):
+        path = "\\\\" + path[8:]
+    elif path.startswith("\\\\?\\") and path[5:6] == ":":
+        path = path[4:]
+    return path.rstrip("\\") + "\\"
+
+
+def registry_tree(root, path):
+    """Yield (key name, value) for all text values in a registry branch."""
+    try:
+        key = winreg.OpenKey(root, path)
+    except OSError:
+        return
+    with key:
+        subkeys, values, _ = winreg.QueryInfoKey(key)
+        for i in range(values):
+            try:
+                value = winreg.EnumValue(key, i)[1]
+            except OSError:
+                continue
+            if isinstance(value, str) and value:
+                yield path.rsplit("\\", 1)[-1], value
+        names = []
+        for i in range(subkeys):
+            try:
+                names.append(winreg.EnumKey(key, i))
+            except OSError:
+                pass
+    for name in names:
+        yield from registry_tree(root, path + "\\" + name)
+
+
+class DriveGuard:
+    """Decides whether a path is on a cloud or shared drive.
+
+    When it can't tell what kind of drive something is, it says shared, so that
+    nothing is deleted there. Make a new one for each check: answers are saved.
+    """
+
+    def __init__(self):
+        self.known = {}
+        found = [os.environ.get(name) for name in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")]
+        # Windows' own list of synced folders, whichever service they belong to
+        found += [value for key, value in registry_tree(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager")
+            if key.lower() == "usersyncroots"]
+        # OneDrive accounts, and SharePoint libraries synced through them
+        found += [value for _, value in registry_tree(
+            winreg.HKEY_CURRENT_USER, r"Software\Microsoft\OneDrive\Accounts")
+            if re.match(r"[A-Za-z]:\\[^\\]", value) and os.path.isdir(value)]
+        for base in ("LOCALAPPDATA", "APPDATA"):
+            try:
+                with open(os.path.join(os.environ[base], "Dropbox", "info.json"), encoding="utf-8") as f:
+                    found += [account.get("path") for account in json.load(f).values()]
+            except (KeyError, OSError, ValueError, AttributeError):
+                pass
+        self.cloud_roots = {tidy(path) for path in found if path}
+        # A program's own folder is not a synced one
+        programs = tuple(tidy(os.environ[n]) for n in ("LOCALAPPDATA", "APPDATA", "ProgramFiles")
+                         if os.environ.get(n))
+        self.cloud_roots = {r for r in self.cloud_roots if not r.startswith(programs)}
+
+    def check(self, path):
+        """CLOUD, SHARED or "" for a file."""
+        try:
+            if os.lstat(path).st_file_attributes & (CLOUD_ONLY | ALWAYS_LOCAL_OR_FREE):
+                return CLOUD
+        except OSError:
+            pass
+        return self.check_folder(os.path.dirname(os.path.abspath(path)))
+
+    def check_folder(self, folder):
+        if folder not in self.known:
+            # Look at the path as given and at where it really leads, because a
+            # mapped drive, link or junction can look like an ordinary folder.
+            real = os.path.realpath(folder)
+            self.known[folder] = self.judge(folder) or self.judge(real)
+        return self.known[folder]
+
+    def judge(self, folder):
+        path = tidy(folder)
+        if path.startswith(tuple(self.cloud_roots)):
+            return CLOUD
+        for part in path.split("\\"):
+            if part in CLOUD_EXACT or part.startswith(CLOUD_NAMES):
+                return CLOUD
+        if path.startswith("\\\\"):
+            return SHARED
+        return self.judge_drive(folder)
+
+    def judge_drive(self, folder):
+        kernel = ctypes.windll.kernel32
+        mount = ctypes.create_unicode_buffer(1024)
+        if not kernel.GetVolumePathNameW(ctypes.c_wchar_p(folder), mount, 1024):
+            return SHARED
+        if kernel.GetDriveTypeW(mount) not in (2, 3, 5, 6):  # USB, disk, disc, memory
+            return SHARED
+        label = ctypes.create_unicode_buffer(261)
+        system = ctypes.create_unicode_buffer(261)
+        if not kernel.GetVolumeInformationW(mount, label, 261, None, None, None, system, 261):
+            return SHARED
+        name = label.value.lower()
+        if name in CLOUD_EXACT or name.startswith(CLOUD_NAMES):
+            return CLOUD
+        return "" if system.value.upper() in LOCAL_SYSTEMS else SHARED
+
+
 # ---------------------------------------------------------------- scanning
 
 def list_files(folder, subfolders, skip_project, min_size, cancel, problems):
@@ -304,10 +429,12 @@ def find_duplicates(folder, subfolders, skip_project, min_size, cancel, report):
     for group in large:
         results += split_by(group, lambda f: hash_file(f.path, cancel, on_read=on_read), problems)
 
-    known = {}
+    known, guard = {}, DriveGuard()
     for group in results:
         for file in group:
-            file.risk = risk_of(file.path, known)
+            drive = guard.check(file.path)
+            file.locked = bool(drive)
+            file.risk = drive or risk_of(file.path, known)
         group.sort(key=lambda f: f.path.lower())
     results.sort(key=lambda g: g[0].size * (len(g) - 1), reverse=True)
     return results, problems
@@ -331,7 +458,13 @@ class SHFILEOPSTRUCTW(ctypes.Structure):
 
 
 def send_to_recycle_bin(paths, hwnd=None):
-    """Recycle files. Windows itself asks first if one cannot be recycled."""
+    """Recycle files. Windows itself asks first if one cannot be recycled.
+
+    Refuses the whole batch if anything in it is on a cloud or shared drive.
+    """
+    guard = DriveGuard()
+    if any(guard.check(path) for path in paths):
+        raise PermissionError("Files on cloud or shared drives are never deleted.")
     names = ctypes.create_unicode_buffer("\0".join(map(os.path.abspath, paths)) + "\0")
     operation = SHFILEOPSTRUCTW()
     operation.hwnd = hwnd
@@ -451,6 +584,11 @@ class App:
         except (ValueError, OverflowError):
             messagebox.showwarning("Not a number", "The smallest file size must be a number.")
             return
+        drive = DriveGuard().check_folder(os.path.abspath(folder))
+        if drive and not messagebox.askokcancel(
+                drive, f"This folder is on a {drive.lower()}, so nothing in it can be deleted "
+                "with this app.\n\nScan it anyway, just to look?"):
+            return
         self.clear_results()
         self.scanned = os.path.abspath(folder)
         self.cancel.clear()
@@ -509,6 +647,9 @@ class App:
         extra = sum(g[0].size * (len(g) - 1) for g in groups)
         text = (f"{len(groups):,} sets of duplicates, {human_size(extra)} could be freed."
                 if groups else "No duplicates found.")
+        locked = sum(f.locked for g in groups for f in g)
+        if locked:
+            text += f" {locked:,} files are on a cloud or shared drive and can't be deleted."
         if problems:
             text += f" {len(problems):,} items could not be read."
         self.status.set(text)
@@ -527,6 +668,11 @@ class App:
     # ticking
     def set_tick(self, row, on):
         """Tick or untick one file. Refuses to tick the last copy in a set."""
+        if on and self.files[row].locked:
+            self.status.set(f"{self.files[row].risk}: this file can't be ticked, "
+                            "because this app never deletes from there.")
+            self.root.bell()
+            return
         if on and row not in self.ticked:
             siblings = self.tree.get_children(self.tree.parent(row))
             if all(r in self.ticked for r in siblings if r != row):
@@ -570,7 +716,9 @@ class App:
         allowed = {"", "Unusual type"} if self.tick_unusual.get() else {""}
         for parent in self.tree.get_children():
             rows = self.tree.get_children(parent)
-            keep = min(rows, key=lambda r: keep_first(self.files[r]))
+            # Keep one on this computer, not only a cloud or shared copy.
+            local = [r for r in rows if not self.files[r].locked]
+            keep = min(local or rows, key=lambda r: keep_first(self.files[r]))
             for row in rows:
                 if row != keep and self.files[row].risk in allowed:
                     self.set_tick(row, True)
@@ -643,6 +791,7 @@ class App:
 
         # Check again: both the file and a copy being kept must be unchanged.
         ready, skipped = [], []
+        guard = DriveGuard()
         for parent in self.tree.get_children():
             rows = self.tree.get_children(parent)
             chosen = [r for r in rows if r in self.ticked]
@@ -651,7 +800,8 @@ class App:
             kept_ok = any(self.files[r].unchanged() for r in rows if r not in self.ticked)
             for row in chosen:
                 file = self.files[row]
-                if kept_ok and len(file.path) < MAX_PATH and file.unchanged():
+                if (kept_ok and len(file.path) < MAX_PATH and file.unchanged()
+                        and not file.locked and not guard.check(file.path)):
                     ready.append(row)
                 else:
                     skipped.append(row)
@@ -688,7 +838,7 @@ class App:
             messagebox.showwarning(
                 "Some files were left alone",
                 f"{len(skipped):,} files were not removed. They may be in use, changed since "
-                f"the scan, or have a very long path. Scan again to refresh the list.\n\n{names}")
+                f"the scan, be on a cloud or shared drive, or have a very long path. Scan again to refresh the list.\n\n{names}")
 
     def close(self):
         self.cancel.set()
